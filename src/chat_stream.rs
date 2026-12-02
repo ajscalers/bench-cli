@@ -10,20 +10,20 @@ use serde::Serialize;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-/// Whether the selected non-streaming choice contains visible text or tool output.
-/// This does not imply a first-token timestamp was observed.
-pub fn response_has_visible_output(response: &serde_json::Value) -> bool {
-    let Some(choices) = response
+fn selected_choice(response: &serde_json::Value) -> Option<&serde_json::Value> {
+    let choices = response
         .get("choices")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return false;
-    };
-    let Some(choice) = choices
+        .and_then(serde_json::Value::as_array)?;
+    choices
         .iter()
         .find(|c| c.get("index").and_then(serde_json::Value::as_u64) == Some(0))
         .or_else(|| choices.first().filter(|c| c.get("index").is_none()))
-    else {
+}
+
+/// Whether the selected non-streaming choice contains visible text or tool output.
+/// This does not imply a first-token timestamp was observed.
+pub fn response_has_visible_output(response: &serde_json::Value) -> bool {
+    let Some(choice) = selected_choice(response) else {
         return false;
     };
     let nonempty = |value: &serde_json::Value| value.as_str().is_some_and(|s| !s.is_empty());
@@ -45,6 +45,31 @@ pub fn response_has_visible_output(response: &serde_json::Value) -> bool {
         || message
             .get("function_call")
             .is_some_and(serde_json::Value::is_object)
+}
+
+/// Classify a completed non-streaming response the way `ChatStreamResult::output_error`
+/// classifies a stream: a reasoning-only length finish is `ReasoningTruncated`.
+pub fn nonstream_output_error(response: &serde_json::Value) -> Option<RequestError> {
+    if response_has_visible_output(response) {
+        return None;
+    }
+    let choice = selected_choice(response);
+    let reasoned = choice.and_then(|c| c.get("message")).is_some_and(|m| {
+        ["reasoning_content", "reasoning"].iter().any(|key| {
+            m.get(key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        })
+    });
+    let length = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(serde_json::Value::as_str)
+        == Some("length");
+    if reasoned && length {
+        Some(RequestError::ReasoningTruncated)
+    } else {
+        Some(RequestError::NoOutputToken)
+    }
 }
 
 #[derive(Debug)]
@@ -442,6 +467,33 @@ where
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn nonstream_reasoning_only_length_finish_is_reasoning_truncated() {
+        let reasoning_only = |key: &str, finish: &str| json!({"choices":[{"index":0,"finish_reason":finish,"message":{"content":null,key:"think"}}]});
+        for key in ["reasoning", "reasoning_content"] {
+            assert_eq!(
+                nonstream_output_error(&reasoning_only(key, "length")),
+                Some(RequestError::ReasoningTruncated)
+            );
+            assert_eq!(
+                nonstream_output_error(&reasoning_only(key, "stop")),
+                Some(RequestError::NoOutputToken)
+            );
+        }
+        assert_eq!(
+            nonstream_output_error(
+                &json!({"choices":[{"index":0,"finish_reason":"length","message":{"content":""}}]})
+            ),
+            Some(RequestError::NoOutputToken)
+        );
+        assert_eq!(
+            nonstream_output_error(
+                &json!({"choices":[{"index":0,"finish_reason":"length","message":{"content":"a","reasoning":"think"}}]})
+            ),
+            None
+        );
+    }
 
     fn event(consumer: &mut Consumer, value: Value, ms: u64) -> Result<(), RequestError> {
         consumer.feed(

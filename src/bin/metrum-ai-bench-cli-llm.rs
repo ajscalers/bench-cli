@@ -252,7 +252,6 @@ struct StreamMetrics {
     total_tokens: u64,
     usage_complete: bool,
     usage_presence: (bool, bool),
-    nonstream_answer_completed: Option<bool>,
     reasoning_tokens: Option<u64>,
     output_error: Option<metrum_ai_bench::error::RequestError>,
     finish_reason: Option<String>,
@@ -376,7 +375,6 @@ async fn make_request(
                 stream.prompt_tokens_present,
                 stream.completion_tokens_present,
             ),
-            nonstream_answer_completed: None,
             reasoning_tokens: stream.reasoning_tokens,
             output_error,
             finish_reason: stream.finish_reason,
@@ -487,11 +485,8 @@ async fn make_request(
                 .get("usage")
                 .map(metrum_ai_bench::chat_stream::usage_presence)
                 .unwrap_or_default(),
-            nonstream_answer_completed: Some(
-                metrum_ai_bench::chat_stream::response_has_visible_output(&json_resp),
-            ),
             reasoning_tokens,
-            output_error: None,
+            output_error: metrum_ai_bench::chat_stream::nonstream_output_error(&json_resp),
             finish_reason: None,
             prompt_words: prompt_word_count,
             completion_words: completion_word_count,
@@ -1349,8 +1344,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     }
                     if streaming {
                         rec = rec.with_chat_outcome(sm.output_error, strict_reasoning);
-                    } else if let Some(answered) = sm.nonstream_answer_completed {
-                        rec = rec.with_nonstream_chat_outcome(answered);
+                    } else {
+                        rec = rec.with_nonstream_chat_outcome(sm.output_error, strict_reasoning);
                     }
                     rec.finish_reason = sm.finish_reason;
                     rec = rec.with_http_trace(http_trace);

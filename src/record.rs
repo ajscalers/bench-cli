@@ -323,6 +323,22 @@ impl RequestRecord {
     /// Record a completed chat stream independently of strict error policy.
     pub fn with_chat_outcome(mut self, error: Option<RequestError>, strict: bool) -> Self {
         self.answer_completed = Some(self.ttft_visible_answer_s.is_some());
+        self.apply_chat_outcome(error, strict);
+        self.with_phase_metrics()
+    }
+
+    /// Record a non-streaming answer without fabricating a first-token clock.
+    pub fn with_nonstream_chat_outcome(
+        mut self,
+        error: Option<RequestError>,
+        strict: bool,
+    ) -> Self {
+        self.answer_completed = Some(error.is_none());
+        self.apply_chat_outcome(error, strict);
+        self
+    }
+
+    fn apply_chat_outcome(&mut self, error: Option<RequestError>, strict: bool) {
         self.outcome = Some(
             match &error {
                 Some(RequestError::ReasoningTruncated) => "reasoning_truncated",
@@ -336,24 +352,6 @@ impl RequestRecord {
             Some(RequestError::ReasoningTruncated) if !strict => None,
             other => other,
         };
-        self.with_phase_metrics()
-    }
-
-    /// Record a non-streaming answer without fabricating a first-token clock.
-    pub fn with_nonstream_chat_outcome(mut self, answered: bool) -> Self {
-        self.answer_completed = Some(answered);
-        self.outcome = Some(
-            if answered {
-                "answer"
-            } else {
-                "no_output_token"
-            }
-            .to_owned(),
-        );
-        if !answered {
-            self.error = Some(RequestError::NoOutputToken);
-        }
-        self
     }
 
     pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {

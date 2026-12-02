@@ -285,3 +285,81 @@ fn bc_cli_002_strict_exit_and_effective_error_matrix() {
         }
     }
 }
+
+fn run_nonstream_reasoning_only(finish_reason: &str, flags: &[&str]) -> (bool, serde_json::Value) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let body = serde_json::json!({"choices":[{"index":0,"finish_reason":finish_reason,"message":{"role":"assistant","content":null,"reasoning":"think"}}],"usage":{"prompt_tokens":4,"completion_tokens":8,"total_tokens":12,"completion_tokens_details":{"reasoning_tokens":8}}}).to_string();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = vec![0; 65536];
+        let mut read = 0;
+        while !request[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+            read += socket.read(&mut request[read..]).unwrap();
+        }
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let prompts = dir.path().join("prompts.jsonl");
+    let data_log = dir.path().join("data.jsonl");
+    std::fs::write(&prompts, "{\"prompt\":\"fixture\"}\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_metrum-ai-bench-cli-llm"))
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            "dummy",
+            "--scenario",
+            "catalog",
+            "--num-requests",
+            "1",
+            "--concurrency",
+            "1",
+            "--mode",
+            "chat",
+            "--model",
+            "stub",
+            "--max-tokens",
+            "8",
+            "--request-timeout",
+            "3",
+            "--log-level",
+            "error",
+        ])
+        .arg("--prompts")
+        .arg(&prompts)
+        .arg("--data-log")
+        .arg(&data_log)
+        .args(flags)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let mut records = request_records(&data_log);
+    assert_eq!(records.len(), 1);
+    (output.status.success(), records.remove(0))
+}
+
+// A non-streaming reasoning-only length finish is classified like the streaming one.
+#[test]
+fn nonstream_reasoning_only_length_finish_is_not_a_failure_by_default() {
+    let (ok, row) = run_nonstream_reasoning_only("length", &[]);
+    assert!(ok);
+    assert_eq!(row["outcome"], "reasoning_truncated");
+    assert_eq!(row["answer_completed"], false);
+    assert!(row["error"].is_null());
+
+    let (strict_ok, strict_row) =
+        run_nonstream_reasoning_only("length", &["--strict-reasoning-truncation"]);
+    assert!(!strict_ok);
+    assert_eq!(strict_row["error"]["kind"], "reasoning_truncated");
+}
+
+#[test]
+fn nonstream_reasoning_only_stop_finish_stays_no_output_token() {
+    let (_, row) = run_nonstream_reasoning_only("stop", &[]);
+    assert_eq!(row["outcome"], "no_output_token");
+    assert_eq!(row["error"]["kind"], "no_output_token");
+}
